@@ -63,7 +63,7 @@ _ssh_cfg_ports(){ # stdin: sshd_config или вывод sshd -T; печатае
        tolower($1)=="listenaddress" && $2 ~ /:[0-9]+$/ && $2 ~ /(^\[|^[0-9.]+:|^[^:]+:[0-9]+$)/ {n=split($2,a,":"); print a[n]}'
 }
 
-_ssh_ports_found(){ # все найденные порты SSH по одному в строке (без запасного 22), может быть пусто
+_ssh_ports_found(){ # все найденные порты SSH по одному в строку (без запасного 22), может быть пусто
   local line addr port sock_ports="" out="" f
   {
     _ssh_session_port
@@ -140,8 +140,20 @@ ssh_client_ip(){ # IP клиента текущей SSH-сессии, пусто
   return 0
 }
 
+# ---------- определение IP-стека ----------
+_net_have_ipv6(){ # 0 если на сервере есть IPv6 (ядро + глобальный адрес или маршрут по умолчанию)
+  if [ -n "${NET_FORCE_IPV6:-}" ]; then [ "$NET_FORCE_IPV6" = 1 ] && return 0 || return 1; fi
+  [ -d /proc/sys/net/ipv6 ] || return 1
+  { ip -6 route show default 2>/dev/null | grep -q .; } \
+    || { ip -6 -o addr show scope global 2>/dev/null | grep -q .; } \
+    || return 1
+  return 0
+}
+
 # ---------- firewall (ufw) ----------
 firewall_apply(){ # firewall_apply PORT... — идемпотентно: SSH + переданные TCP-порты, затем enable
+  # IPV6 в UFW ставим по реальному стеку: на dual-stack/IPv6-only — yes (правила (v6) создаются
+  # автоматически для ufw allow PORT/tcp), на IPv4-only — no.
   local p ssh_ports="" sess="" have
   command -v ufw >/dev/null 2>&1 || die "ufw не установлен (apt-get install ufw)"
   for p in "$@"; do _ssh_valid_port "$p" || die "firewall: неверный порт '$p'"; done
@@ -157,10 +169,12 @@ firewall_apply(){ # firewall_apply PORT... — идемпотентно: SSH + �
   Firewall НЕ включён, чтобы не закрыть доступ к серверу. Проверь: ss -tlnp | grep ssh ; sshd -T | grep -i ^port"
   fi
   if [ -f "$UFW_DEFAULTS_FILE" ]; then
+    local want_v6="no"
+    if _net_have_ipv6; then want_v6="yes"; fi
     if grep -q '^IPV6=' "$UFW_DEFAULTS_FILE"; then
-      sed -i 's/^IPV6=.*/IPV6=no/' "$UFW_DEFAULTS_FILE"
+      sed -i "s/^IPV6=.*/IPV6=$want_v6/" "$UFW_DEFAULTS_FILE"
     else
-      echo 'IPV6=no' >> "$UFW_DEFAULTS_FILE"
+      echo "IPV6=$want_v6" >> "$UFW_DEFAULTS_FILE"
     fi
   fi
   # сначала allow, потом default deny: если ufw уже активен, deny вступает в силу сразу
@@ -182,7 +196,8 @@ firewall_apply(){ # firewall_apply PORT... — идемпотентно: SSH + �
   ufw default allow outgoing >/dev/null
   ufw default deny routed >/dev/null
   ufw --force enable >/dev/null
-  echo "SSH-порты в firewall: ${ssh_ports# }"
+  local v6stat="off"; _net_have_ipv6 && v6stat="on (UFW IPV6=yes)"
+  echo "SSH-порты в firewall: ${ssh_ports# }; IPv6: ${v6stat}"
   ufw status 2>/dev/null | sed -n '1,14p' || true
   return 0
 }
