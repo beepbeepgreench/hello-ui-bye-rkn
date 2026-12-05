@@ -10,6 +10,7 @@ set -Eeuo pipefail
 
 SCRIPT_VERSION="@@VERSION@@"
 SELF_URL="@@SELF_URL@@"
+UPDATE_URL="@@UPDATE_URL@@"
 XUI_VERSION="v3.11.0"   # закреплено: проверено с Xray 26.10.21 (Reality-XHTTP, Sudoku, VLESS-enc)
 declare -A XUI_SHA256=(
   [amd64]="0ddfa4702f595442e2962acd81addc768fdacaa4ff2672c971a0463dae744916"
@@ -251,15 +252,29 @@ panel_text(){ # инструкция по входу в панель через 
 PANEL
 }
 cmd_panel(){ require_installed; load_config; panel_text; }
-cmd_update(){ # скачать свежий скрипт с GitHub (main) и запустить повторную установку — данные сохраняются
-  local new="$STATE/install.sh.new" url="${SELF_URL%/*/install.sh}/main/install.sh" v
+cmd_update(){ # скачать свежий скрипт с заданной ветки/версии и запустить повторную установку
+  local new="$STATE/install.sh.new" url="$UPDATE_URL" v
+
   require_installed
+
+  [ -n "$url" ] || die "не задан UPDATE_URL — обновление невозможно"
+
   echo "Скачиваю свежую версию: $url"
-  curl -fsSL --retry 2 --connect-timeout 15 -o "$new" "$url" || { rm -f "$new"; die "не удалось скачать скрипт с GitHub — проверь интернет на сервере и повтори"; }
-  bash -n "$new" && grep -q '^SCRIPT_VERSION="v' "$new" || { rm -f "$new"; die "скачанный файл повреждён или это не vpn-setup — ничего не изменено"; }
+
+  curl -fsSL --retry 2 --connect-timeout 15 -o "$new" "$url" \
+    || { rm -f "$new"; die "не удалось скачать скрипт с GitHub — проверь интернет и повтори"; }
+
+  bash -n "$new" \
+    && grep -q '^SCRIPT_VERSION="' "$new" \
+    || { rm -f "$new"; die "скачанный файл повреждён или это не vpn-setup — ничего не изменено"; }
+
   v=$(sed -n 's/^SCRIPT_VERSION="\(.*\)"$/\1/p' "$new" | head -n 1) || true
-  mv "$new" "$STATE/install.sh"; chmod 700 "$STATE/install.sh"
+
+  mv "$new" "$STATE/install.sh"
+  chmod 700 "$STATE/install.sh"
+
   echo "Было: ${SCRIPT_VERSION}, стало: ${v:-?}. Запускаю обновление (пользователи и ссылки сохраняются)…"
+
   VPN_SETUP_REEXEC=1 exec bash "$STATE/install.sh" install
 }
 
@@ -428,33 +443,41 @@ cmd_install(){
   step "2/9 SSH-ключ"
   if [ -n "${SSH_PUBKEY:-}" ]; then ssh_add_pubkey "$SSH_PUBKEY"; else echo "ключ не передан — пропускаю"; fi
 
-  step "3/9 IPv6 off, BBR, swap"
-  local IFACE
-  IFACE=$(ip -4 route show default | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}') || true
-  [ -n "$IFACE" ] || die "не найден сетевой интерфейс с маршрутом по умолчанию"
-  local V6="" CLIENT_IP; CLIENT_IP=$(ssh_client_ip)
-  case "$CLIENT_IP" in
-    *:*) warn "ты подключён по IPv6 ($CLIENT_IP) — IPv6 не отключаю, чтобы не потерять доступ" ;;
-    *) V6="net.ipv6.conf.all.disable_ipv6 = 1
-net.ipv6.conf.default.disable_ipv6 = 1
-net.ipv6.conf.${IFACE}.disable_ipv6 = 1" ;;
-  esac
+  step "3/9 BBR, swap (IPv6 сохраняем)"
+
+  # IPv6 автоматически не отключаем.
+  # Это не мешает работе на IPv4-only VPS и сохраняет dual-stack.
   cat > /etc/sysctl.d/90-vpn.conf <<EOF
-# vpn-setup: IPv6 выключен (клиенты подключаются по IPv4), BBR для длинных каналов с потерями
-${V6}
+# vpn-setup: IPv6 сохраняется; BBR для длинных каналов с потерями
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 vm.swappiness = 10
 EOF
+
   echo tcp_bbr > /etc/modules-load.d/bbr.conf
   modprobe tcp_bbr 2>/dev/null || true
-  sysctl -q -p /etc/sysctl.d/90-vpn.conf || warn "часть sysctl не применилась (виртуализация?)"
-  if [ -z "$(swapon --show --noheadings 2>/dev/null)" ] && [ "$(awk '/MemTotal/{print $2}' /proc/meminfo)" -lt 3000000 ] && [ ! -e /swapfile ]; then
-    if fallocate -l 1G /swapfile 2>/dev/null && chmod 600 /swapfile && mkswap -q /swapfile && swapon /swapfile; then
-      echo '/swapfile none swap sw 0 0' >> /etc/fstab; echo "swap 1G создан"
-    else rm -f /swapfile; warn "swap создать не удалось (OpenVZ/LXC?) — продолжаю без него"; fi
+
+  sysctl -q -p /etc/sysctl.d/90-vpn.conf \
+    || warn "часть sysctl не применилась (виртуализация?)"
+
+  if [ -z "$(swapon --show --noheadings 2>/dev/null)" ] \
+    && [ "$(awk '/MemTotal/{print $2}' /proc/meminfo)" -lt 3000000 ] \
+    && [ ! -e /swapfile ]; then
+
+    if fallocate -l 1G /swapfile 2>/dev/null \
+      && chmod 600 /swapfile \
+      && mkswap -q /swapfile \
+      && swapon /swapfile; then
+
+      echo '/swapfile none swap sw 0 0' >> /etc/fstab
+      echo "swap 1G создан"
+    else
+      rm -f /swapfile
+      warn "swap создать не удалось (OpenVZ/LXC?) — продолжаю без него"
+    fi
   fi
-  echo "интерфейс ${IFACE}: IPv6 $([ -n "$V6" ] && echo off || echo оставлен), $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo '?')"
+
+  echo "IPv6 не отключается автоматически, TCP congestion control: $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo '?')"
 
   step "4/9 3X-UI ${XUI_VERSION}"
   local XUI_CUR="" XUI_UPGRADED=0
@@ -733,16 +756,25 @@ MENU
 # ===================== запуск =====================
 # Запуск через "bash <(curl ...)": сохраняем себя в $STATE и продолжаем из файла
 # (нужно для ежедневного бэкапа по cron и последующих команд).
-if [ "$(id -u)" = 0 ] && [ ! -f "$0" ] && [ -z "${VPN_SETUP_REEXEC:-}" ] && [ "${SELF_URL#@@}" = "$SELF_URL" ]; then
+# Запуск через "bash <(curl ...)": сохраняем именно скачанную версию скрипта.
+if [ "$(id -u)" = 0 ] \
+  && [ ! -f "$0" ] \
+  && [ -z "${VPN_SETUP_REEXEC:-}" ] \
+  && [ "${SELF_URL#@@}" = "$SELF_URL" ]; then
+
   install -d -m 700 "$STATE"
-  # сначала ссылка на тег версии; если тега ещё нет — та же версия из main
-  if { curl -fsSL --retry 2 --connect-timeout 15 -o "$STATE/install.sh.new" "$SELF_URL" 2>/dev/null \
-       || curl -fsSL --retry 2 --connect-timeout 15 -o "$STATE/install.sh.new" "${SELF_URL%/*/install.sh}/main/install.sh"; } \
-     && bash -n "$STATE/install.sh.new" \
-     && grep -c "^SCRIPT_VERSION=\"${SCRIPT_VERSION}\"$" "$STATE/install.sh.new" >/dev/null; then
-    mv "$STATE/install.sh.new" "$STATE/install.sh"; chmod 700 "$STATE/install.sh"
+
+  if curl -fsSL --retry 2 --connect-timeout 15 \
+      -o "$STATE/install.sh.new" "$SELF_URL" \
+    && bash -n "$STATE/install.sh.new" \
+    && grep -Fqx "SCRIPT_VERSION=\"$SCRIPT_VERSION\"" "$STATE/install.sh.new"; then
+
+    mv "$STATE/install.sh.new" "$STATE/install.sh"
+    chmod 700 "$STATE/install.sh"
+
     VPN_SETUP_REEXEC=1 exec bash "$STATE/install.sh" "$@"
   fi
+
   rm -f "$STATE/install.sh.new"
   warn "не удалось сохранить копию скрипта — ежедневный бэкап по cron работать не будет"
 fi

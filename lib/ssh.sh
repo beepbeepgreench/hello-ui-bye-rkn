@@ -195,7 +195,8 @@ firewall_apply(){ # firewall_apply PORT... — идемпотентно: SSH + �
   ufw default deny incoming >/dev/null
   ufw default allow outgoing >/dev/null
   ufw default deny routed >/dev/null
-  ufw --force enable >/dev/null
+  ufw --force enable >/dev/null \
+  || die "не удалось включить UFW — проверь firewall вручную"
   local v6stat="off"; _net_have_ipv6 && v6stat="on (UFW IPV6=yes)"
   echo "SSH-порты в firewall: ${ssh_ports# }; IPv6: ${v6stat}"
   ufw status 2>/dev/null | sed -n '1,14p' || true
